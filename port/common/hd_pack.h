@@ -63,9 +63,26 @@ public:
 	uint32 pageCount() const { return _nPages; }
 	uint32 indexBytes() const { return _cacheBytes; }   /* index en mémoire (statistiques) */
 	uint32 indexLoads() const { return _loads; }
+	/* pages du dernier groupe trouvé par find() (premier, dernier) */
+	void lastGroupPages(uint32 &lo, uint32 &hi) const { lo = _lastLo; hi = _lastHi; }
+
+	/* Lecture anticipée en arrière-plan (grosses animations : dragon noir, chute, générique). Le jeu demande les pages
+	   qui suivent la trame affichée ; le thread de préchargement les lit dans un tampon en RAM, et la trame suivante
+	   est créée depuis la RAM, sans attendre le disque. Sur PC, le jeu appelle pumpAhead() lui-même. */
+	static void setAheadEnv(void (*lock)(), void (*unlock)(), unsigned (*freeKB)());
+	void requestAhead(uint32 page, uint32 n);   /* jeu */
+	bool takePage(uint32 page, void *dst);      /* jeu : copie une page déjà lue en avance */
+	bool pumpAhead();                           /* thread de préchargement : vrai s'il a lu quelque chose */
+	bool aheadPending() const { return _ahWant && !_ahBusy; }
+	uint32 statAheadHit = 0, statAheadRead = 0;
 private:
 	struct Group { uint16 id, nFrames, nPieces; uint32 off, size; };
-	struct Cached { uint16 id; uint32 lastUse; std::vector<HdSprFrame> frames; std::vector<HdSprPiece> pieces; uint32 bytes; };
+	struct Cached { uint16 id; uint32 lastUse; std::vector<HdSprFrame> frames; std::vector<HdSprPiece> pieces; uint32 bytes; uint32 pageLo, pageHi; };
+	uint32 _lastLo = 0, _lastHi = 0;
+	Disc::File *_bgF = nullptr;                 /* fichier séparé pour le thread (tampon propre) */
+	volatile bool _ahWant = false, _ahBusy = false;
+	uint32 _ahReqLo = 0, _ahReqN = 0;           /* demande en attente */
+	byte *_ahData = nullptr; uint32 _ahLo = 0, _ahN = 0;   /* pages prêtes en RAM */
 	Cached *loadGroup(const Group &g);
 	Disc::File *_f;
 	int _pageSize = 256; uint32 _pageBytes = 18432, _nPages = 0, _version = 2;

@@ -13,6 +13,10 @@ static snd_stream_hnd_t g_speech = SND_STREAM_INVALID;
 static bool g_speechRunning = false;
 static const int kSpeechBuf = 65536;                  /* octets par canal : 32768 echantillons = 867 ms a 37,8 kHz ; marge ~430 ms contre les pauses du jeu (lecture disque) */
 static uint64_t g_spT0 = 0, g_spRealMs = 0;           /* heure de depart du flux, duree des donnees reelles */
+/* trames fournies a l'AICA depuis le depart du flux : le tampon (32768 trames) est rempli d'avance, donc ce qui a ete
+   reellement joue vaut au plus « fourni - 32768 ». Sert a ne jamais declarer une replique finie avant que l'AICA l'ait jouee
+   (sur console, le depart reel du flux peut suivre snd_stream_start avec du retard : fins de repliques coupees). */
+static volatile uint32_t g_spSupplied = 0;
 alignas(32) static int16_t g_spOut[32768 * 2];
 static mutex_t g_mutex = MUTEX_INITIALIZER;
 static volatile bool g_run = false;
@@ -165,6 +169,7 @@ static void *speechCb(snd_stream_hnd_t, int bytesReq, int *bytesRecv) {
 	if (frames > 32768) frames = 32768;
 	if (frames < 0) frames = 0;
 	Snd::Mixer::get().renderSpeechNative(g_spOut, frames);
+	g_spSupplied += frames;
 	*bytesRecv = frames * 2 * ch;
 	return g_spOut;
 }
@@ -172,9 +177,15 @@ static void *speechCb(snd_stream_hnd_t, int bytesReq, int *bytesRecv) {
 static void speechService() {
 	int ev; bool active; bool stereo;
 	{ Snd::Lock lk; Snd::Mixer &m = Snd::Mixer::get(); ev = m.takeSpeechEvent(); active = m.speechActive(); stereo = m.speechStereo(); }
-	if (ev && g_speechRunning) { snd_stream_stop(g_speech); g_speechRunning = false; }
+	if (ev && g_speechRunning) {
+		/* diagnostic : réplique arrêtée par le jeu avant sa fin réelle (nouvelle réplique, fin de dialogue) */
+		const uint64_t now = timer_ms_gettime64();
+		if (now + 150 < g_spT0 + g_spRealMs) printf("BD: parole coupee a %u ms sur %u (evenement %d)\n", (unsigned)(now - g_spT0), (unsigned)g_spRealMs, ev);
+		snd_stream_stop(g_speech); g_speechRunning = false;
+	}
 	if (ev == 1 && active) {
 		int real; { Snd::Lock lk; real = Snd::Mixer::get().speechRealFrames(); }
+		g_spSupplied = 0;
 		snd_stream_start(g_speech, 37800, stereo ? 1 : 0); g_speechRunning = true;
 		g_spT0 = timer_ms_gettime64(); g_spRealMs = (uint64_t)real * 1000 / 37800;
 	}
@@ -184,7 +195,9 @@ static void speechService() {
 		uint64_t now = timer_ms_gettime64();
 		/* garde-fou : si la fin n'est jamais signalee (flux AICA bloque), on termine 1,5 s apres la duree reelle,
 		   sinon le drapeau moteur 0x8000 reste pose et le personnage ne repond plus */
-		if ((ended && now >= g_spT0 + g_spRealMs + 40) || now >= g_spT0 + g_spRealMs + 1500) {
+		uint32_t realFrames; { Snd::Lock lk; realFrames = (uint32_t)Snd::Mixer::get().speechRealFrames(); }
+		const bool played = g_spSupplied >= realFrames + (uint32_t)(kSpeechBuf / 2);   /* tout le reel est sorti du tampon */
+		if ((ended && played && now >= g_spT0 + g_spRealMs + 40) || now >= g_spT0 + g_spRealMs + 1500) {
 			if (!ended) printf("BD: parole debloquee par le garde-fou (%u ms)\n", (unsigned)g_spRealMs);
 			Snd::Lock lk; Snd::Mixer::get().finishSpeech(); active = false;
 		}

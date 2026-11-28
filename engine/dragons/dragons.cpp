@@ -451,6 +451,15 @@ void DragonsEngine::gameLoop() {
 #ifdef BD_SIM_DIAG
 		{	static int mg = BdProf::envInt("BD_MG", 0);   /* simulateur : lancer directement un mini-jeu (code spécial) */
 			if (mg) { const int op = mg; mg = 0; _scriptOpcodes->_specialOpCodes->run(op); } }
+		{	/* simulateur : jouer en boucle une animation d'acteur (mesure de charge) : BD_ANIM=fichier, BD_ANIMSEQ, BD_ANIMX/Y */
+			static int an = BdProf::envInt("BD_ANIM", 0);
+			if (an) {
+				Actor *a = _actorManager->loadActor(an, BdProf::envInt("BD_ANIMSEQ", 0), BdProf::envInt("BD_ANIMX", 160), BdProf::envInt("BD_ANIMY", 199),
+				                                    BdProf::envInt("BD_ANIMPRI", 2));
+				an = 0;
+				if (a) { a->setFlag(ACTOR_FLAG_80); a->setFlag(ACTOR_FLAG_100); a->setFlag(ACTOR_FLAG_200); }
+			}
+		}
 #endif
 		_scene->draw();
 		_screen->updateScreen();

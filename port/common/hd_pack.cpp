@@ -1,5 +1,8 @@
 #define FORBIDDEN_SYMBOL_ALLOW_ALL
 #include "hd_pack.h"
+#include <algorithm>
+#include <stdlib.h>
+#include <string.h>
 #include "disc.h"
 #include <string.h>
 
@@ -58,6 +61,58 @@ HdSprPack::HdSprPack() : _f(nullptr) {}
 HdSprPack::~HdSprPack() {
 	for (Cached *c : _cache) delete c;
 	if (_f) Disc::close(_f);
+	if (_bgF) Disc::close(_bgF);
+	free(_ahData);
+}
+
+static void (*s_ahLock)() = nullptr, (*s_ahUnlock)() = nullptr;
+static unsigned (*s_ahFreeKB)() = nullptr;
+void HdSprPack::setAheadEnv(void (*lock)(), void (*unlock)(), unsigned (*freeKB)()) { s_ahLock = lock; s_ahUnlock = unlock; s_ahFreeKB = freeKB; }
+static void ahLock() { if (s_ahLock) s_ahLock(); }
+static void ahUnlock() { if (s_ahUnlock) s_ahUnlock(); }
+
+void HdSprPack::requestAhead(uint32 page, uint32 n) {
+	if (!_f || n == 0 || page >= _nPages) return;
+	if (page + n > _nPages) n = _nPages - page;
+	ahLock();
+	/* déjà lues ou demandées : rien à faire */
+	const bool have = _ahData && page >= _ahLo && page + n <= _ahLo + _ahN;
+	const bool asked = _ahWant && page >= _ahReqLo && page + n <= _ahReqLo + _ahReqN;
+	if (!have && !asked && !_ahBusy) { _ahReqLo = page; _ahReqN = n; _ahWant = true; }
+	ahUnlock();
+}
+
+bool HdSprPack::takePage(uint32 page, void *dst) {
+	bool ok = false;
+	ahLock();
+	if (_ahData && page >= _ahLo && page < _ahLo + _ahN) {
+		memcpy(dst, _ahData + (size_t)(page - _ahLo) * _pageBytes, _pageBytes);
+		ok = true; statAheadHit++;
+	}
+	ahUnlock();
+	return ok;
+}
+
+bool HdSprPack::pumpAhead() {
+	ahLock();
+	if (!_ahWant || _ahBusy) { ahUnlock(); return false; }
+	const uint32 lo = _ahReqLo, n = _ahReqN;
+	_ahWant = false; _ahBusy = true;
+	ahUnlock();
+	const size_t bytes = (size_t)n * _pageBytes;
+	byte *buf = nullptr;
+	if (!s_ahFreeKB || s_ahFreeKB() > bytes / 1024 + 512) buf = (byte *)malloc(bytes);   /* garder de la marge pour le jeu */
+	bool ok = false;
+	if (buf) {
+		if (!_bgF) _bgF = Disc::open("HDSPR.DAT", true);
+		ok = _bgF && Disc::readAt(_bgF, _dataStart + lo * _pageBytes, buf, (uint32)bytes) == (long)bytes;
+	}
+	ahLock();
+	if (ok) { free(_ahData); _ahData = buf; _ahLo = lo; _ahN = n; statAheadRead += n; buf = nullptr; }
+	_ahBusy = false;
+	ahUnlock();
+	free(buf);
+	return ok;
 }
 
 static uint32 rd32(const byte *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32)p[3] << 24); }
@@ -122,6 +177,8 @@ HdSprPack::Cached *HdSprPack::loadGroup(const Group &g) {
 		f.pieces = c->pieces.data();
 		if ((uint32)f.firstPiece + f.nPieces > g.nPieces) { delete c; return nullptr; }
 	}
+	c->pageLo = 0xffffffff; c->pageHi = 0;
+	for (const HdSprPiece &pc : c->pieces) { c->pageLo = std::min(c->pageLo, pc.page); c->pageHi = std::max(c->pageHi, pc.page); }
 	c->bytes = (uint32)(g.nFrames * sizeof(HdSprFrame) + g.nPieces * sizeof(HdSprPiece) + sizeof(Cached));
 	_loads++;
 	return c;
@@ -148,6 +205,7 @@ const HdSprFrame *HdSprPack::find(int actorFile, uint16 frameOffset, int kind) {
 		_cache.push_back(c); _cacheBytes += c->bytes;
 	}
 	c->lastUse = _use;
+	_lastLo = c->pageLo; _lastHi = c->pageHi;
 	size_t lo = 0, hi = c->frames.size();
 	while (lo < hi) { size_t mid = (lo + hi) / 2; if (c->frames[mid].keyLo < frameOffset) lo = mid + 1; else hi = mid; }
 	return (lo < c->frames.size() && c->frames[lo].keyLo == frameOffset) ? &c->frames[lo] : nullptr;

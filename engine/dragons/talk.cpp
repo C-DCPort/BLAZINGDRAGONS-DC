@@ -25,6 +25,7 @@
 #include "dragons/cursor.h"
 #include "dragons/actorresource.h"
 #include "dragons/talk.h"
+#include "bdprof.h"
 #include "dragons/text_fr.h"
 #include "dragons/sound.h"
 #include "dragons/dragons.h"
@@ -223,6 +224,7 @@ uint8 Talk::conversation_related_maybe(uint16 *dialogText, uint16 x, uint16 y, u
 	if (*dialogText != 0) {
 		/* check for space or hyphen */
 		curDialogTextPtr = dialogText;
+		bool noVoice = false;
 		bool endSeen = false; /* fin de voix constatee alors qu'il restait des pages de sous-titres */
 		do {
 			uint16 *pageStart = curDialogTextPtr;
@@ -403,7 +405,8 @@ uint8 Talk::conversation_related_maybe(uint16 *dialogText, uint16 x, uint16 y, u
 			}
 			/* Sous-titres longs : les pages defilent seules, au rythme de la voix (proportionnel au nombre de caracteres),
 			   et les pages restantes restent lisibles meme apres la fin de la voix. */
-			bool morePages = *puVar18 != 0 && (!_vm->isFlagSet(ENGINE_FLAG_1000_SUBTITLES_DISABLED) || param_7 != 0);
+			/* Texte non affiche (generique de fin, sous-titres coupes) : pas de pagination, on attend la fin de la voix. */
+			bool morePages = *puVar18 != 0 && !_vm->isUnkFlagSet(ENGINE_UNK1_FLAG_1) && (!_vm->isFlagSet(ENGINE_FLAG_1000_SUBTITLES_DISABLED) || param_7 != 0);
 			uint32 pageMs = 0;
 			{
 				uint32 total = 0; for (uint16 *q = dialogText; *q; q++) total++;
@@ -412,11 +415,23 @@ uint8 Talk::conversation_related_maybe(uint16 *dialogText, uint16 x, uint16 y, u
 				pageMs = total ? (speechMs * pageLen) / total : 0;
 				uint32 readMs = pageLen * 55; if (readMs < 1800) readMs = 1800;
 				if (!endSeen && speechMs && pageMs >= 1200) { if (pageMs < 1800) pageMs = 1800; } else pageMs = readMs;
+				/* Replique sans voix (ex. fin du jeu sur le disque francais) : la page reste affichee le temps de la lire. */
+				if (!_vm->isFlagSet(ENGINE_FLAG_8000) && !endSeen) { noVoice = true; pageMs = readMs; }
 			}
 			uint32 pageT0 = g_system->getMillis();
+#ifdef BD_SIM_DIAG
+			if (BdProf::envFlag("BD_TALKLOG")) {
+				char l0[48]; int k = 0; for (; k < 40 && asStack2592[k]; k++) l0[k] = asStack2592[k] < 128 ? (char)asStack2592[k] : '?'; l0[k] = 0;
+				BdProf::say("TALK %u page %u lignes, suite %d, voix %u ms, page %u ms, drapeau8000 %d : %s\n", (unsigned)g_system->getMillis(), (unsigned)sVar4,
+				            (int)morePages, (unsigned)_vm->_sound->speechDurationMs(), (unsigned)pageMs, (int)_vm->isFlagSet(ENGINE_FLAG_8000) + 10*(int)_vm->isUnkFlagSet(ENGINE_UNK1_FLAG_1) + 100*(int)_vm->isFlagSet(ENGINE_FLAG_1000_SUBTITLES_DISABLED) + 1000*(int)param_7 + 10000*(int)param_5, l0);
+			}
+#endif
 			do {
 				curDialogTextPtr = puVar18;
-				if (!_vm->isFlagSet(ENGINE_FLAG_8000)) goto LAB_80032e18;
+				if (!_vm->isFlagSet(ENGINE_FLAG_8000)) {
+					if (!noVoice || _vm->isUnkFlagSet(ENGINE_UNK1_FLAG_1) || (_vm->isFlagSet(ENGINE_FLAG_1000_SUBTITLES_DISABLED) && param_7 == 0)) goto LAB_80032e18;
+					if (g_system->getMillis() - pageT0 >= pageMs) { returnStatus = 1; goto LAB_80032e18; }
+				}
 				_vm->waitForFrames(1);
 				if (_vm->_sound->_dat_8006bb60_sound_related != 0) {
 					_vm->_sound->_dat_8006bb60_sound_related = 0;
@@ -452,6 +467,9 @@ uint8 Talk::conversation_related_maybe(uint16 *dialogText, uint16 x, uint16 y, u
 			returnStatus = 2;
 			curDialogTextPtr = puVar18;
 			LAB_80032e18:
+#ifdef BD_SIM_DIAG
+			if (BdProf::envFlag("BD_TALKLOG")) BdProf::say("TALK %u fin de page (statut %d, drapeau8000 %d, reste %d)\n", (unsigned)g_system->getMillis(), (int)returnStatus, (int)_vm->isFlagSet(ENGINE_FLAG_8000), (int)(*curDialogTextPtr != 0));
+#endif
 			//TODO CheckIfCdShellIsOpen();
 			if (!_vm->isUnkFlagSet(ENGINE_UNK1_FLAG_1)) {
 				_vm->_fontManager->clearTextDialog((uint) _dat_8008e7e8_dialogBox_x1, (uint) _dat_8008e844_dialogBox_y1,

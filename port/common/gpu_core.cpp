@@ -81,31 +81,43 @@ void Core::releaseTex(Tex &t) {
 static bool oldestEvictable(uint32 frame, uint32 lastUse) { return lastUse + 3 <= frame; }
 
 bool Core::makeRoom(size_t need) {
-	while (_used + need > _budget) {
-		Tex *best = nullptr; std::map<Key, Tex>::iterator bi = _tex.end();
-		LayerEntry *bl = nullptr; int bidx = 0; bool hp = false;
-		for (auto it = _tex.begin(); it != _tex.end(); ++it)
-			if (oldestEvictable(_frame, it->second.lastUse) && (!best || it->second.lastUse < best->lastUse)) { best = &it->second; bi = it; hp = false; bl = nullptr; }
-		for (auto &l : _layers)
-			for (auto &t : l.second.tiles)
-				if (oldestEvictable(_frame, t.second.lastUse) && (!best || t.second.lastUse < best->lastUse)) { best = &t.second; bl = &l.second; bidx = t.first; bi = _tex.end(); hp = false; }
-		for (auto &l : _hdLayers)
-			for (auto &t : l.second.l.tiles)
-				if (oldestEvictable(_frame, t.second.lastUse) && (!best || t.second.lastUse < best->lastUse)) { best = &t.second; bl = &l.second.l; bidx = t.first; bi = _tex.end(); hp = false; }
-		for (auto &t : _hdPages)
-			if (oldestEvictable(_frame, t.second.lastUse) && (!best || t.second.lastUse < best->lastUse)) { best = &t.second; bl = nullptr; bidx = (int)t.first; bi = _tex.end(); hp = true; }
-		if (!best) return false;
-		dropOpsUsing(best->handle);
-		_sink->texDestroy(best->handle);
-		_used -= best->bytes;
+	if (_used + need <= _budget) return true;
+	/* Un seul parcours des caches : les textures évinçables sont triées de la plus ancienne à la plus récente, puis libérées
+	   jusqu'à avoir la place (avant : un parcours complet de tous les caches pour CHAQUE texture libérée ; en fin de partie
+	   les caches comptent des centaines d'entrées, parcourues en mémoire non contiguë : lent sur la console). */
+	struct Cand { uint32 use; int kind; std::map<Key, Tex>::iterator ti; LayerEntry *l; int idx; uint32 page; Tex *t; };
+	std::vector<Cand> c; c.reserve(64);
+	for (auto it = _tex.begin(); it != _tex.end(); ++it)
+		if (oldestEvictable(_frame, it->second.lastUse)) c.push_back({ it->second.lastUse, 0, it, nullptr, 0, 0, &it->second });
+	for (auto &l : _layers)
+		for (auto &t : l.second.tiles)
+			if (oldestEvictable(_frame, t.second.lastUse)) c.push_back({ t.second.lastUse, 1, _tex.end(), &l.second, t.first, 0, &t.second });
+	for (auto &l : _hdLayers)
+		for (auto &t : l.second.l.tiles)
+			if (oldestEvictable(_frame, t.second.lastUse)) c.push_back({ t.second.lastUse, 1, _tex.end(), &l.second.l, t.first, 0, &t.second });
+	for (auto &t : _hdPages)
+		if (oldestEvictable(_frame, t.second.lastUse)) c.push_back({ t.second.lastUse, 2, _tex.end(), nullptr, 0, t.first, &t.second });
+	std::stable_sort(c.begin(), c.end(), [](const Cand &a, const Cand &b) { return a.use < b.use; });
+	for (const Cand &k : c) {
+		if (_used + need <= _budget) break;
+		dropOpsUsing(k.t->handle);
+		_sink->texDestroy(k.t->handle);
+		_used -= k.t->bytes;
 		stats.texEvicted++;
-		if (hp) _hdPages.erase((uint32)bidx); else if (bl) bl->tiles.erase(bidx); else _tex.erase(bi);
+		if (k.kind == 2) _hdPages.erase(k.page); else if (k.kind == 1) k.l->tiles.erase(k.idx); else _tex.erase(k.ti);
 	}
-	return true;
+	/* entrées de couches sans tuile, inutilisées depuis longtemps (palettes de fondus, anciennes scènes) : retirées */
+	for (auto it = _layers.begin(); it != _layers.end();) {
+		if (it->second.tiles.empty() && it->second.lastUse + 600 < _frame) it = _layers.erase(it); else ++it;
+	}
+	return _used + need <= _budget;
 }
 
 uint32 Core::createTex(int w, int h, int fmt, size_t &bytes) {
 	bytes = (size_t)w * h * 2;
+#ifdef BD_SIM_DIAG
+	if (BdProf::envFlag("BD_TEXNEW")) BdProf::say("TEXNEW %u %dx%d fmt %d\n", _frame, w, h, fmt);
+#endif
 	if (!makeRoom(bytes)) { stats.texFailed++; return 0; }
 	uint32 hd;
 	{ BdProf::Scope prof(BdProf::TEX); hd = _sink->texCreate(w, h, fmt, _stage); }
@@ -214,13 +226,15 @@ template <class F>
 bool Core::build(int w, int h, int mode, F get, int &tw, int &th, int &fmt) {
 	tw = pow2(w); th = pow2(h);
 	if (tw * th > STAGE_PX) return false;
-	memset(_stage, 0, (size_t)tw * th * 2);
+	/* seule la marge (à droite de w, sous h) est mise à zéro : le reste est entièrement écrit */
+	if (th > h) memset(_stage + (size_t)h * tw, 0, (size_t)(th - h) * tw * 2);
 	bool semi = false;
 	for (int y = 0; y < h; y++) {
 		uint16 *d = _stage + y * tw;
+		if (tw > w) memset(d + w, 0, (size_t)(tw - w) * 2);
 		for (int x = 0; x < w; x++) {
 			uint16 c = get(x, y);
-			if (!c) continue;
+			if (!c) { d[x] = 0; continue; }
 			if (mode == 1 && (c & 0x8000)) semi = true;
 			d[x] = (c & 0x7fff) | 0x8000;
 		}
@@ -293,7 +307,16 @@ void Core::sprite(const Graphics::Surface &s, const byte *palette, int x, int y,
 	const int mode = modeOf(alpha);
 	const byte *px = (const byte *)s.getPixels();
 	uint32 h1 = 2166136261u, h2 = 0x9e3779b9u;
-	for (int j = 0; j < s.h; j++) hashBytes(px + j * s.pitch, s.w, h1, h2);
+	/* trame d'acteur (fichier + décalage de trame) : son contenu ne change jamais, inutile de relire tous ses pixels à chaque image */
+	if (Dragons::g_spriteKey) {
+		auto m = _frameHash.find(Dragons::g_spriteKey);
+		if (m != _frameHash.end() && m->second.wh == (uint32)((s.w << 16) | s.h)) { h1 = m->second.h1; h2 = m->second.h2; }
+		else {
+			for (int j = 0; j < s.h; j++) hashBytes(px + j * s.pitch, s.w, h1, h2);
+			_frameHash[Dragons::g_spriteKey] = { h1, h2, (uint32)((s.w << 16) | s.h) };
+		}
+	} else if (Dragons::g_surfaceVer) { h1 = Dragons::g_surfaceVer; h2 = 0x27d4eb2fu ^ (uint32)(uintptr_t)px; }
+	else for (int j = 0; j < s.h; j++) hashBytes(px + j * s.pitch, s.w, h1, h2);
 	Key key = {{ h1, h2, (uint32)((s.w << 16) | s.h), hashPalette(palette), (uint32)mode, 0 }};
 
 	auto it = _tex.find(key);
@@ -302,33 +325,58 @@ void Core::sprite(const Graphics::Surface &s, const byte *palette, int x, int y,
 		memcpy(pal, palette, 512);
 		int tw, th, fmt;
 		auto get = [&](int xx, int yy) -> uint16 { return pal[px[yy * s.pitch + xx]]; };
+		/* un seul parcours préalable : rectangle des pixels visibles et part de demi-transparence */
+		int nS = 0, nV = 0, bx0 = s.w, by0 = s.h, bx1 = 0, by1 = 0;
+		for (int yy = 0; yy < s.h; yy++) {
+			const byte *row = px + yy * s.pitch;
+			int rx0 = -1, rx1 = -1;
+			for (int xx = 0; xx < s.w; xx++) {
+				const uint16 c = pal[row[xx]];
+				if (!c) continue;
+				nV++; if (c & 0x8000) nS++;
+				if (rx0 < 0) rx0 = xx;
+				rx1 = xx;
+			}
+			if (rx0 >= 0) { if (rx0 < bx0) bx0 = rx0; if (rx1 + 1 > bx1) bx1 = rx1 + 1; if (yy < by0) by0 = yy; by1 = yy + 1; }
+		}
 		/* sprite surtout demi-transparent (brume du village…) : traînées de pixels durs -> flou doux (couleur pondérée
-		   par l'opacité, et opacité floutées) */
-		int nS = 0, nV = 0;
-		if (mode == 1) for (int yy = 0; yy < s.h; yy++) for (int xx = 0; xx < s.w; xx++) { const uint16 c = get(xx, yy); if (c) { nV++; if (c & 0x8000) nS++; } }
+		   par l'opacité, et opacité floutées). Fenêtre 7×3 calculée en deux passes (lignes puis colonnes), mêmes sommes. */
 		bool soft = mode == 1 && !Dragons::g_spriteNoSoft && nV > 64 && nS * 4 > nV * 3;   /* jamais pour le texte et ses cadres (FontManager::draw) */
 		if (soft) {
-			enum { SX = 3, SY = 1 };
+			enum { SX = 3, SY = 1, NW = (2 * SX + 1) * (2 * SY + 1) };
 			tw = pow2(s.w); th = pow2(s.h);
 			if (tw * th > STAGE_PX) soft = false;
 			else {
 				memset(_stage, 0, (size_t)tw * th * 2);
+				const int W = s.w;
+				std::vector<int32> hs((size_t)s.h * W * 4);   /* sommes horizontales (A, R, G, B) par pixel */
+				std::vector<int32> pre((size_t)(W + 1) * 4);
+				for (int yy = 0; yy < s.h; yy++) {
+					const byte *row = px + yy * s.pitch;
+					for (int k = 0; k < 4; k++) pre[k] = 0;
+					for (int xx = 0; xx < W; xx++) {
+						const uint16 c = pal[row[xx]];
+						int32 *p = &pre[(xx + 1) * 4], *q = &pre[xx * 4];
+						if (!c) { p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3]; continue; }
+						const int a = (c & 0x8000) ? 8 : 15;
+						p[0] = q[0] + a; p[1] = q[1] + a * (c & 31); p[2] = q[2] + a * ((c >> 5) & 31); p[3] = q[3] + a * ((c >> 10) & 31);
+					}
+					int32 *o = &hs[(size_t)yy * W * 4];
+					for (int xx = 0; xx < W; xx++) {
+						const int l = std::max(0, xx - SX), r = std::min(W, xx + SX + 1);
+						for (int k = 0; k < 4; k++) o[xx * 4 + k] = pre[r * 4 + k] - pre[l * 4 + k];
+					}
+				}
 				for (int yy = 0; yy < s.h; yy++)
-					for (int xx = 0; xx < s.w; xx++) {
-						int A = 0, R = 0, G = 0, B = 0, n = 0;
-						for (int j = -SY; j <= SY; j++) {
-							const int y2 = yy + j; if (y2 < 0 || y2 >= s.h) { n += 2 * SX + 1; continue; }
-							for (int i = -SX; i <= SX; i++) {
-								const int x2 = xx + i; n++;
-								if (x2 < 0 || x2 >= s.w) continue;
-								const uint16 c = get(x2, y2); if (!c) continue;
-								const int a = (c & 0x8000) ? 8 : 15;
-								A += a; R += a * (c & 31); G += a * ((c >> 5) & 31); B += a * ((c >> 10) & 31);
-							}
+					for (int xx = 0; xx < W; xx++) {
+						int32 A = 0, R = 0, G = 0, B = 0;
+						for (int j = std::max(0, yy - SY); j <= std::min(s.h - 1, yy + SY); j++) {
+							const int32 *v = &hs[((size_t)j * W + xx) * 4];
+							A += v[0]; R += v[1]; G += v[2]; B += v[3];
 						}
 						if (!A) continue;
 						const uint16 c = (uint16)((R / A) | ((G / A) << 5) | ((B / A) << 10));
-						const int a = (A + n / 2) / n;
+						const int a = (A + NW / 2) / NW;
 						if (a > 0) _stage[yy * tw + xx] = pack4444(c, a);
 					}
 				fmt = FMT_4444;
@@ -340,10 +388,6 @@ void Core::sprite(const Graphics::Surface &s, const byte *palette, int x, int y,
 		if (!hd) { stats.skipped++; return; }
 		Tex tx; tx.handle = hd; tx.bytes = bytes; tx.lastUse = _frame;
 		{	/* rectangle des pixels visibles, en pixels (le texte est dessiné dans une surface plein écran presque vide) */
-			int bx0 = s.w, by0 = s.h, bx1 = 0, by1 = 0;
-			for (int yy = 0; yy < s.h; yy++)
-				for (int xx = 0; xx < s.w; xx++)
-					if (get(xx, yy)) { if (xx < bx0) bx0 = xx; if (xx >= bx1) bx1 = xx + 1; if (yy < by0) by0 = yy; if (yy >= by1) by1 = yy + 1; }
 			if (soft && bx1 > bx0) { bx0 = std::max(0, bx0 - 3); bx1 = std::min((int)s.w, bx1 + 3); by0 = std::max(0, by0 - 1); by1 = std::min((int)s.h, by1 + 1); }
 			if (bx1 <= bx0) tx.bx0 = tx.bx1 = 0;
 			else { tx.bx0 = (float)std::max(0, bx0 - 1); tx.by0 = (float)std::max(0, by0 - 1); tx.bx1 = (float)std::min((int)s.w, bx1 + 1); tx.by1 = (float)std::min((int)s.h, by1 + 1); }   /* marge d'un texel (filtrage) */
@@ -621,7 +665,9 @@ void Core::layer(const Graphics::Surface &s, uint32 version, const byte *palette
 			uint16 p4[256], p2[256];
 			for (int c = 0; c < 256; c++) { p4[c] = (pal[c] & 0x8000) ? 0 : pal[c]; p2[c] = (pal[c] & 0x8000) ? (pal[c] & 0x7fff) : 0; }
 			p4[0] = p2[0] = 0;
+			const size_t nOps = _ops.size();
 			if (layerPal(s, version, p4, 0, left, top, winW, winH) && layerPal(s, version, p2, 2, left, top, winW, winH)) { _opqLayer = false; return; }
+			_ops.resize(nOps);   /* une moitié seulement : tout par l'ancien chemin (pas de double dessin) */
 		}
 		drawTiles(entry(4), s, pal, 4, BL_ALPHA, left, top, winW, winH, false);
 		drawTiles(entry(2), s, pal, 2, BL_ADD, left, top, winW, winH, false);
@@ -637,13 +683,16 @@ int Core::paletteBank(const uint16 *pal, int mode) {
 	for (int i = 0; i < 256; i++) h = (h ^ pal[i]) * 16777619u;
 	h ^= (uint32)mode * 0x9e3779b9u;
 	for (int b = 0; b < 4; b++) if (_bankSet[b] && _bankHash[b] == h) { _bankUse[b] = _frame; return b; }
-	/* banque libre ou la plus ancienne, jamais une déjà utilisée dans cette image */
+	/* banque libre ou la plus ancienne. Jamais une banque utilisée dans cette image ni dans les deux précédentes : sur la
+	   vraie console, le PVR dessine encore l'image précédente pendant que la suivante se prépare, et la mémoire des palettes
+	   est lue au moment du rendu ; réécrire une banque qu'il utilise donne des points de couleurs fausses (gros plan de la
+	   fourmi : points roses / rouges). Flycast rend tout d'un coup, il ne le montrait pas. Sans banque libre : ancien chemin. */
 	int best = -1;
 	for (int b = 0; b < 4; b++) {
-		if (_bankSet[b] && _bankUse[b] == _frame) continue;
+		if (_bankSet[b] && _bankUse[b] + 2 >= _frame) continue;
 		if (best < 0 || !_bankSet[b] || (_bankSet[best] && _bankUse[b] < _bankUse[best])) best = b;
 	}
-	if (best < 0) return -1;
+	if (best < 0) { stats.palBusy++; return -1; }
 	_sink->setPalette(best, pal, mode);
 	_bankSet[best] = true; _bankHash[best] = h; _bankUse[best] = _frame;
 	return best;
@@ -804,6 +853,7 @@ void Core::vqBounds(const byte *buf, int fmt, Tex &t) {
 }
 
 bool Core::hdLoad(HdLayerEntry &h) {
+	stats.hdLoads++;
 	/* Tuile par tuile, avec un seul tampon de 18 Ko : lire la couche entière d'un coup demandait 110 Ko (640x480)
 	   à plus de 700 Ko (décors larges) de mémoire contiguë, souvent indisponibles juste après un changement de salle. */
 	const HdEntry &e = *h.e;
@@ -860,6 +910,10 @@ bool Core::hdLayer(const char *scene, int layerNum, const Common::Rect &r, Alpha
 		h.l.tiles.clear();
 	}
 	if (h.l.tiles.empty() && !hdLoad(h)) { if (++h.tries >= 120) h.failed = true; else h.retryAt = _frame + 2; stats.hdLoadRetry++; return false; }
+	/* toutes les tuiles de la couche restent « utilisées » tant qu'elle est dessinée, même hors de l'écran (décor large, s05b,
+	   tournoi) : sinon la mémoire vidéo pleine évinçait une tuile hors champ, ce qui faisait relire et renvoyer toute la couche
+	   (pic de lenteur), et la couche passait en original pendant le rechargement (cascade qui n'est en HD que par moments) */
+	for (auto &t : h.l.tiles) t.second.lastUse = _frame;
 
 	const int w = h.l.w, hh = h.l.h;               /* pixels d'origine */
 	const int winW = std::min(w, (int)DRAGONS_SCREEN_WIDTH);
@@ -964,39 +1018,89 @@ bool Core::hdSprite(int actorFile, uint16 frameOffset, int paletteKind, int x, i
 	if (f && g_hdSprExpectW && (f->w != g_hdSprExpectW || f->h != g_hdSprExpectH)) { g_hdSprWhy = 8; return false; }
 	if (!f || f->w == 0 || f->h == 0) { g_hdSprWhy = 3; stats.hdSprMissNoFrame++; if (actorFile >= 0 && actorFile < 1024) { stats.missByActor[actorFile]++; stats.missKinds[actorFile] |= 1 << (paletteKind & 7); } return false; }
 	/* toutes les pages de la trame doivent être là, sinon l'original (jamais une trame à moitié HD).
-	   Les pages manquantes de la trame sont lues d'un seul coup (pages consécutives : un seul déplacement de la tête, ~120 ms sur GD-ROM). */
+	   Pages manquantes : d'abord celles déjà lues en avance (RAM), puis le disque, par blocs de pages consécutives
+	   (un seul déplacement de la tête par bloc ; avant : une commande GD-ROM par page au-delà de 32 pages, soit
+	   jusqu'à 72 commandes pour une trame plein écran). */
 	const int PS = _hdSpr->pageSize();
 	const uint32 PB = _hdSpr->pageBytes();
-	uint32 lo = 0xffffffff, hi = 0;
+	uint32 gLo, gHi; _hdSpr->lastGroupPages(gLo, gHi);
+#ifdef BD_SIM_DIAG
+	if (BdProf::envInt("BD_SPRLOG", -1) == actorFile) {
+		uint32 a = 0xffffffff, z = 0; int miss = 0;
+		for (int i = 0; i < f->nPieces; i++) { uint32 pg = _hdSpr->piece(f, i).page; a = std::min(a, pg); z = std::max(z, pg); if (!_hdPages.count(pg)) miss++; }
+		BdProf::say("SPR %u trame %x pages %u-%u (%d morceaux, %d absentes) groupe %u-%u\n", _frame, (unsigned)frameOffset, a, z, f->nPieces, miss, gLo, gHi);
+	}
+#endif
+	{	/* entièrement hors de l'écran : rien à charger (générique : la route continue d'avancer hors champ pendant la
+		   scène du fou du roi ; ses pages étaient relues du disque et chassaient celles du fou de la mémoire vidéo) */
+		const float w0 = (float)(f->w * scale) / (float)DRAGONS_ENGINE_SPRITE_100_PERCENT_SCALE;
+		const float h0 = (float)(f->h * scale) / (float)DRAGONS_ENGINE_SPRITE_100_PERCENT_SCALE;
+		if (x + w0 <= 0 || x >= DRAGONS_SCREEN_WIDTH || y + h0 <= 0 || y >= DRAGONS_SCREEN_HEIGHT) { stats.hdSprHit++; return true; }
+	}
+	uint32 lo = 0xffffffff, hi = 0, fHi = 0;
 	for (int i = 0; i < f->nPieces; i++) {
 		const uint32 page = _hdSpr->piece(f, i).page;
+		fHi = std::max(fHi, page);
 		auto it = _hdPages.find(page);
 		if (it != _hdPages.end()) { it->second.lastUse = _frame; continue; }
 		if (_hdPagesFailed.count(page)) { g_hdSprWhy = 4; return false; }
 		lo = std::min(lo, page); hi = std::max(hi, page);
 	}
+	auto addPage = [&](uint32 page, uint8 fmt, const byte *src) -> int {   /* 1 créée, 0 plus de place, -1 échec */
+		if (fmt > 2) { _hdPagesFailed.insert(page); return -1; }
+		if (!makeRoom(PB)) return 0;
+		uint32 h;
+		{ BdProf::Scope prof(BdProf::TEX); h = _sink->texCreateVQ(PS, fmt, src); }
+		if (!h) { stats.texFailed++; return 0; }
+		Tex t = { h, (size_t)PB, _frame };
+		_hdPages[page] = t;
+		_used += PB; stats.texCreated++; stats.bytesCreated += PB;
+		return 1;
+	};
 	if (lo <= hi) {
-		uint32 n = hi - lo + 1;
-		byte *buf = n <= 32 ? (byte *)BD_ALIGNED_ALLOC((size_t)n * PB) : nullptr;
-		bool grouped = buf != nullptr && _hdSpr->readPages(lo, (int)n, buf);
-		if (!grouped) { free(buf); buf = (byte *)BD_ALIGNED_ALLOC(PB); n = 0; }
+		enum { CHUNK = 32 };
+		byte *buf = (byte *)BD_ALIGNED_ALLOC((size_t)CHUNK * PB);
 		if (!buf) { g_hdSprWhy = 5; return false; }
+		/* 1) pages lues en avance par le thread de préchargement */
 		for (int i = 0; i < f->nPieces; i++) {
 			const HdSprPiece &pc = _hdSpr->piece(f, i);
-			if (_hdPages.count(pc.page)) continue;
-			const byte *src = buf;
-			bool ok = true;
-			if (grouped) src = buf + (size_t)(pc.page - lo) * PB;
-			else ok = _hdSpr->readPage(pc.page, buf);
-			ok = ok && pc.fmt <= 2 && makeRoom(PB);
-			uint32 h = 0;
-			if (ok) { BdProf::Scope prof(BdProf::TEX); h = _sink->texCreateVQ(PS, pc.fmt, src); }
-			if (!h) { g_hdSprWhy = ok ? 6 : 7; stats.texFailed++; if (!ok) _hdPagesFailed.insert(pc.page); free(buf); return false; }
-			Tex t = { h, (size_t)PB, _frame };
-			_hdPages[pc.page] = t;
-			_used += PB; stats.texCreated++; stats.bytesCreated += PB;
+			if (_hdPages.count(pc.page) || !_hdSpr->takePage(pc.page, buf)) continue;
+			if (addPage(pc.page, pc.fmt, buf) <= 0) { free(buf); g_hdSprWhy = 6; return false; }
+		}
+		/* 2) le reste depuis le disque, par blocs de CHUNK pages consécutives */
+		for (uint32 c0 = lo; c0 <= hi; ) {
+			uint32 first = 0xffffffff, last = 0;
+			for (int i = 0; i < f->nPieces; i++) {
+				const uint32 pg = _hdSpr->piece(f, i).page;
+				if (pg < c0 || pg >= c0 + CHUNK || _hdPages.count(pg)) continue;
+				first = std::min(first, pg); last = std::max(last, pg);
+			}
+			if (first > last) { c0 += CHUNK; continue; }
+			const uint32 n = last - first + 1;
+			if (!_hdSpr->readPages(first, (int)n, buf)) {
+				/* lecture groupée impossible : page par page */
+				for (int i = 0; i < f->nPieces; i++) {
+					const HdSprPiece &pc = _hdSpr->piece(f, i);
+					if (pc.page < first || pc.page > last || _hdPages.count(pc.page)) continue;
+					if (!_hdSpr->readPage(pc.page, buf)) { _hdPagesFailed.insert(pc.page); free(buf); g_hdSprWhy = 7; return false; }
+					if (addPage(pc.page, pc.fmt, buf) <= 0) { free(buf); g_hdSprWhy = 6; return false; }
+				}
+			} else {
+				for (int i = 0; i < f->nPieces; i++) {
+					const HdSprPiece &pc = _hdSpr->piece(f, i);
+					if (pc.page < first || pc.page > last || _hdPages.count(pc.page)) continue;
+					if (addPage(pc.page, pc.fmt, buf + (size_t)(pc.page - first) * PB) <= 0) { free(buf); g_hdSprWhy = 6; return false; }
+				}
+			}
+			c0 = first + CHUNK;
 		}
 		free(buf);
+	}
+	/* 3) lecture anticipée : les pages qui suivent cette trame dans son groupe (trames suivantes de l'animation) */
+	/* seulement pour une trame qu'il a fallu charger (animation en cours de lecture), pas pour les sprites déjà en place */
+	if (lo <= hi && fHi + 1 <= gHi && !_hdPages.count(fHi + 1)) {
+		enum { AHEAD = 96 };   /* ~290 Ko : deux à trois trames plein écran */
+		_hdSpr->requestAhead(fHi + 1, std::min<uint32>(AHEAD, gHi - fHi));
 	}
 	const float dw = (float)(f->w * scale) / (float)DRAGONS_ENGINE_SPRITE_100_PERCENT_SCALE;
 	const float dh = (float)(f->h * scale) / (float)DRAGONS_ENGINE_SPRITE_100_PERCENT_SCALE;
@@ -1017,22 +1121,39 @@ bool Core::hdSprite(int actorFile, uint16 frameOffset, int paletteKind, int x, i
 
 void Core::layerWrappedY(const Graphics::Surface &s, const byte *palette, int yOffset) {
 	BdProf::Sub profSub(BdProf::S_WRAPY);
-	BdProf::Scope profPrep(BdProf::PREP);
 	if (s.w <= 0 || s.h <= 0 || s.format.bytesPerPixel != 1) return;
-	const byte *px = (const byte *)s.getPixels();
-	uint32 h1 = 2166136261u, h2 = 0x9e3779b9u;
-	for (int j = 0; j < s.h; j++) hashBytes(px + j * s.pitch, s.w, h1, h2);
-	Key key = {{ h1, h2, (uint32)((s.w << 16) | s.h), hashPalette(palette), 0xC0DE, 1 }};
-	auto it = _layers.find(key);
-	if (it == _layers.end()) {
-		LayerEntry e; e.w = s.w; e.h = s.h; e.lastUse = _frame;
-		it = _layers.insert(std::make_pair(key, e)).first;
+	/* Générique de fin : surface de 320×208 qui défile en boucle, une ligne de texte de 8 pixels écrite toutes les
+	   24 images. Dessinée en bandes de 8 lignes, chacune une petite texture gardée d'après son contenu : une nouvelle
+	   ligne ne convertit plus que sa bande (avant : toute la surface, deux tuiles de 256×256, à chaque ligne). */
+	enum { BAND = 8 };
+	const int H = s.h, top = ((yOffset % H) + H) % H;
+	struct NoSoft { NoSoft() { Dragons::g_spriteNoSoft++; } ~NoSoft() { Dragons::g_spriteNoSoft--; } } noSoft;
+	/* Avec une version de contenu (Credits), l'empreinte de chaque bande n'est recalculée que quand le texte change. */
+	const uint32 ver = Dragons::g_surfaceVer;
+	static uint32 s_ver = 0; static const byte *s_px = nullptr; static uint32 s_bandKey[64];
+	const int nb = std::min<int>((H + BAND - 1) / BAND, 64);
+	if (ver && (ver != s_ver || s_px != (const byte *)s.getPixels())) {
+		for (int b = 0; b < nb; b++) {
+			uint32 h1 = 2166136261u, h2 = 0x9e3779b9u;
+			for (int j = b * BAND; j < std::min(H, (b + 1) * BAND); j++) hashBytes((const byte *)s.getPixels() + (size_t)j * s.pitch, s.w, h1, h2);
+			s_bandKey[b] = (h1 ^ (h2 * 0x85ebca6bu)) | 1u;
+		}
+		s_ver = ver; s_px = (const byte *)s.getPixels();
 	}
-	it->second.lastUse = _frame;
-	uint16 pal[256];
-	memcpy(pal, palette, 512);
-	const int top = ((yOffset % s.h) + s.h) % s.h;
-	drawTiles(it->second, s, pal, 0, BL_ALPHA, 0, top, std::min<int>(s.w, DRAGONS_SCREEN_WIDTH), DRAGONS_SCREEN_HEIGHT, true);
+	for (int b0 = 0; b0 < H; b0 += BAND) {
+		const int bh = std::min<int>(BAND, H - b0);
+		int d = b0 - top;                    /* position à l'écran du haut de la bande */
+		if (d <= -bh) d += H;
+		int r0 = 0;
+		if (d < 0) { r0 = -d; d = 0; }       /* bande coupée par le haut de l'écran */
+		if (d >= DRAGONS_SCREEN_HEIGHT) continue;
+		Graphics::Surface band;
+		band.init(s.w, bh, s.pitch, (byte *)s.getPixels() + (size_t)b0 * s.pitch, s.format);
+		if (ver && b0 / BAND < 64) Dragons::g_surfaceVer = s_bandKey[b0 / BAND];
+		sprite(band, palette, 0, d, Common::Rect(0, r0, std::min<int>(s.w, DRAGONS_SCREEN_WIDTH), bh), false, Dragons::NORMAL,
+		       DRAGONS_ENGINE_SPRITE_100_PERCENT_SCALE);
+		Dragons::g_surfaceVer = ver;
+	}
 }
 
 /* ---- fin d'image ---- */

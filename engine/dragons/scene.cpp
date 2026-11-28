@@ -46,20 +46,31 @@ namespace Dragons {
    (l'entrée 0 et le bit de transparence de l'entrée 1 sont retouchés au chargement, on compare le reste). */
 /* Entrees de palette réellement utilisées par une couche (mémorisées par scène/couche/version) : une scène peut recolorer des entrées
    qui ne servent qu'aux sprites (dialogues, éclairages) sans toucher aux couleurs du décor. */
-struct LayerUse { const void *stage; const void *surf; uint32 ver; bool valid; bool used[256]; };
+struct LayerUse { const void *stage; const void *surf; uint32 ver; bool valid; bool used[256]; uint32 cnt[256]; };
 static LayerUse g_layerUse[3];
 static const bool *layerUsedColours(const void *stage, uint8 n, uint32 ver, const Graphics::Surface *surf) {
 	if (n >= 3 || !surf || surf->format.bytesPerPixel != 1) return nullptr;
 	LayerUse &u = g_layerUse[n];
 	if (!u.valid || u.stage != stage || u.surf != surf || u.ver != ver) {
-		for (int i = 0; i < 256; i++) u.used[i] = false;
+		for (int i = 0; i < 256; i++) { u.used[i] = false; u.cnt[i] = 0; }
 		for (int y = 0; y < surf->h; y++) {
 			const byte *row = (const byte *)surf->getBasePtr(0, y);
-			for (int x = 0; x < surf->w; x++) u.used[row[x]] = true;
+			for (int x = 0; x < surf->w; x++) u.cnt[row[x]]++;
 		}
+		for (int i = 0; i < 256; i++) u.used[i] = u.cnt[i] != 0;
 		u.stage = stage; u.surf = surf; u.ver = ver; u.valid = true;
 	}
 	return u.used;
+}
+/* Couche faite surtout de couleurs animées (neige des pièges s08a / s08b : trajectoires des flocons dans la couche avant) :
+   son image HD contient ces pixels avec les couleurs de référence (points roses / verts figés sur tout l'écran) ; elle est
+   dessinée en original, avec les couleurs du moment, comme sur PlayStation. Appeler après layerUsedColours. */
+static bool layerMostlyAnimated(uint8 n, const bool *anim) {
+	if (n >= 3 || !g_layerUse[n].valid) return false;
+	const LayerUse &u = g_layerUse[n];
+	uint32 tot = 0, a = 0;
+	for (int i = 1; i < 256; i++) { tot += u.cnt[i]; if (anim[i]) a += u.cnt[i]; }
+	return tot && a * 2 > tot;
 }
 /* Quelques couleurs changées (animation de palette : eau, ligne du pêcheur, carte) ne font plus repasser tout le décor en
    original, ce qui le faisait clignoter : on tolère jusqu'à 1/16 des couleurs utilisées (au moins 3). Un fondu, qui
@@ -83,11 +94,24 @@ static bool paletteIntactUsed(const byte *cur, const byte *ref, const bool *used
 
 /* sprite peint avec la palette du décor : seules les couleurs qu'il utilise comptent (l'eau animée du lac
    change d'autres entrées et faisait repasser le pêcheur en original quelques images) */
+/* couleurs utilisées par la trame d'acteur en cours (clé : fichier + décalage de trame, contenu fixe) : calculées une fois
+   par trame au lieu de relire tous ses pixels jusqu'à quatre fois par image */
+static uint32 s_sprUsedKey = 0;
+struct SprUsed { uint32 bits[8]; uint32 wh; };
+static std::map<uint32, SprUsed> s_sprUsed;
 static bool spritePaletteOk(const byte *cur, const byte *ref, const Graphics::Surface *s) {
 	if (!s || !s->getPixels() || s->format.bytesPerPixel != 1) return false;
 	bool used[256] = { false };
 	const byte *px = (const byte *)s->getPixels();
-	for (int j = 0; j < s->h; j++) for (int i = 0; i < s->w; i++) used[px[j * s->pitch + i]] = true;
+	const uint32 wh = ((uint32)s->w << 16) | (uint32)s->h;
+	auto su = s_sprUsedKey ? s_sprUsed.find(s_sprUsedKey) : s_sprUsed.end();
+	if (su != s_sprUsed.end() && su->second.wh == wh) {
+		const SprUsed &u = su->second;
+		for (int i = 0; i < 256; i++) used[i] = (u.bits[i >> 5] >> (i & 31)) & 1;
+	} else {
+		for (int j = 0; j < s->h; j++) for (int i = 0; i < s->w; i++) used[px[j * s->pitch + i]] = true;
+		if (s_sprUsedKey) { SprUsed u; memset(&u, 0, sizeof(u)); u.wh = wh; for (int i = 0; i < 256; i++) if (used[i]) u.bits[i >> 5] |= 1u << (i & 31); s_sprUsed[s_sprUsedKey] = u; }
+	}
 	int nUsed = 0, nDiff = 0;
 	for (int i = 2; i < 256; i++) {
 		if (!used[i]) continue;
@@ -586,6 +610,7 @@ void Scene::draw() {
 					const AlphaBlendMode am = actor->isFlagSet(ACTOR_FLAG_8000) ? NONE : NORMAL;
 					byte *apal = actor->getPalette();
 					/* sprite HD : genre de palette 1 (commune), 2 (celle du décor) ou 0 (propre), celles des images HD ; sinon l'original */
+					s_sprUsedKey = 0x80000000u | ((uint32)(actor->_actorResource->_id & 0x7fff) << 16) | actor->_frameOffset;
 					const int pkind0 = (apal == _screen->getPalette(1)) ? 1 : (apal == _screen->getPalette(0)) ? 2 : (apal == actor->_actorResource->getPalette() ? 0 : -1);
 					if (g_hdGraphics && g_renderBackend && pkind0 < 0) { g_hdSprPalMiss++; if (apal == _screen->getPalette(0)) g_hdSprPal0++; else if (apal == _screen->getPalette(4)) g_hdSprPal4++; }
 					int pkind = pkind0;
@@ -601,6 +626,7 @@ void Scene::draw() {
 						sprBgNote(_stage, (int)actor->_actorResource->_id, actor->_frameOffset, pkind, *s, apal, _screen->getPalette(0),
 						          x + (actor->isFlagSet(ACTOR_FLAG_200) ? 0 : _camera.x), y + (actor->isFlagSet(ACTOR_FLAG_200) ? 0 : _camera.y), flip);
 #endif
+					s_sprUsedKey = 0;
 					g_hdSprExpectW = s->w; g_hdSprExpectH = s->h;
 					bool hdOk = g_hdGraphics && g_renderBackend && pkind >= 0 && palOk &&
 							g_renderBackend->hdSprite((int)actor->_actorResource->_id, actor->_frameOffset, pkind0 == 2 ? 2 : pkind, x, y, flip, am, actor->_scale);
@@ -622,7 +648,11 @@ void Scene::draw() {
 					if (hdOk) {
 						// dessiné en HD
 					} else
-					_screen->copyRectToSurface8bpp(*s, apal, x, y, Common::Rect(s->w, s->h), flip, am, actor->_scale);
+					{
+						g_spriteKey = 0x80000000u | ((uint32)(actor->_actorResource->_id & 0x7fff) << 16) | actor->_frameOffset;
+						_screen->copyRectToSurface8bpp(*s, apal, x, y, Common::Rect(s->w, s->h), flip, am, actor->_scale);
+						g_spriteKey = 0;
+					}
 					if (_vm->isDebugMode()) {
 						_screen->drawRect(0x7fff, Common::Rect(x, y, x + s->w, y + s->h), actor->_actorID);
 						drawActorNumber(x + s->w, y + 8, actor->_actorID);
@@ -775,6 +805,7 @@ void Scene::drawBgLayer(uint8 layerNumber, Common::Rect rect, Graphics::Surface 
 		if (!_stage->isLayerHdOk(layerNumber)) { s_enterWhy = 'N'; g_hdLayNotPristine++; hdLayStatNote(_stage->getName(), layerNumber, false, (int)_stage->getLayerAlphaMode(layerNumber), 2); }
 		else if (!paletteIntactUsed(_screen->getPalette(0), _stage->getPalette(), layerUsedColours(_stage, layerNumber, _stage->getLayerVersion(layerNumber), surface))
 		         && !(layerNumber > 0 && s_bgPalOk)) {   /* fond intact : ce n'est pas un fondu, mais une animation des couleurs de cette couche (neige de s08a) */ s_enterWhy = 'P'; g_hdLayPal++; g_hdPalDiff[0]++; hdLayStatNote(_stage->getName(), layerNumber, false, (int)_stage->getLayerAlphaMode(layerNumber), 1); }
+		else if (layerNumber > 0 && s_palAnimN > 0 && layerMostlyAnimated(layerNumber, s_palAnim)) { s_enterWhy = 'S'; g_hdLayPal++; hdLayStatNote(_stage->getName(), layerNumber, false, (int)_stage->getLayerAlphaMode(layerNumber), 1); }
 		else {
 			if (layerNumber == 0) s_bgPalOk = true;
 			const AlphaBlendMode am = _stage->getLayerAlphaMode(layerNumber);
@@ -949,6 +980,9 @@ void Scene::drawBgLayer(uint8 layerNumber, Common::Rect rect, Graphics::Surface 
 #endif
 #ifdef BD_SIM_DIAG
 					if (s_palAnimN > 0 && BdProf::envFlag("BD_PALDBG")) { const byte *cp = _screen->getPalette(0); for (int i = 0; i < 256; i++) if (s_palAnim[i]) BdProf::say("PALANIM %s c%d i%d %04x\n", _stage->getName(), layerNumber, i, READ_LE_UINT16(cp + i * 2)); }
+#endif
+#ifdef BD_SIM_DIAG
+					if (BdProf::envFlag("BD_NOANIM")) s_palAnimN = 0;   /* essai : sans les couleurs animées par-dessus le décor HD */
 #endif
 					if (s_palAnimN > 0) {   /* réactivé : le rectangle noir de s12a venait des tuiles HD évincées (corrigé dans hdPatch) */
 						/* Animation de palette (eau…) : les pixels des couleurs animées, et eux seuls, sont redessinés depuis le décor

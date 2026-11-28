@@ -626,9 +626,9 @@ public:
 			       (unsigned long)(pvr_mem_available() / 1024));
 #ifdef BD_GPU
 			if (gpuCore)
-				dbglog(DBG_INFO, "GPU : %u textures creees, %u evincees, %u echecs, %u sautees, %u decors HD a recharger, %u quads, VRAM textures %lu Ko\n",
+				dbglog(DBG_INFO, "GPU : %u textures creees, %u evincees, %u echecs, %u sautees, %u decors HD a recharger, %u quads, VRAM textures %lu Ko, palettes sans banque %u\n",
 				       gpuCore->stats.texCreated, gpuCore->stats.texEvicted, gpuCore->stats.texFailed, gpuCore->stats.skipped, gpuCore->stats.hdLoadRetry,
-				       gpuCore->stats.quads, (unsigned long)(gpuCore->usedBytes() / 1024));
+				       gpuCore->stats.quads, (unsigned long)(gpuCore->usedBytes() / 1024), gpuCore->stats.palBusy);
 #endif
 			if (gpuCore) {
 				dbglog(DBG_INFO, "HD sprites : %u dessines, %u trames absentes du pack, %u palette autre ; textures echouees %u ; index %u Ko en memoire, %u chargements\n",
@@ -670,16 +670,20 @@ static unsigned pfFreeKB() {
 	return (unsigned)(((long)mi.fordblks + rest) / 1024);
 }
 static void pfSleep(int ms) { thd_sleep(ms); }
+static Gpu::HdSprPack *volatile g_aheadPack = nullptr;   /* lecture anticipée des sprites HD (grosses animations) */
 static void *pfThread(void *) {
 	for (;;) {
+		Gpu::HdSprPack *ap = g_aheadPack;
+		if (ap && ap->pumpAhead()) { thd_pass(); continue; }   /* passe avant le préchargement des scènes : l'animation en cours attend */
 		if (Prefetch::pump()) thd_pass();
-		else thd_sleep(150);
+		else thd_sleep(ap && ap->aheadPending() ? 2 : 20);
 	}
 	return nullptr;
 }
 static void startPrefetch() {
 	Prefetch::Env e = { pfFreeKB, pfLock, pfUnlock };
 	Prefetch::setEnv(e);
+	Gpu::HdSprPack::setAheadEnv(pfLock, pfUnlock, pfFreeKB);
 	Disc::setSleepHook(pfSleep);
 	if (thd_create(true, pfThread, nullptr)) dbglog(DBG_INFO, "BD: prechargement en arriere-plan actif\n");
 	else dbglog(DBG_ERROR, "BD: thread de prechargement impossible\n");
@@ -773,7 +777,7 @@ int main(int, char **) {
 		static Gpu::HdPack hdPack; static Gpu::HdSprPack hdSprPack;
 		if (hdPack.open()) core.setHdPack(&hdPack);
 		/* HDSPR.DAT et l'intro HD sont faits d'après la version France : avec un autre disque, sprites d'origine */
-		if (hdSprPack.open()) { core.setHdSprPack(&hdSprPack); g_hdSprPackPtr = &hdSprPack; }
+		if (hdSprPack.open()) { core.setHdSprPack(&hdSprPack); g_hdSprPackPtr = &hdSprPack; g_aheadPack = &hdSprPack; }
 		dbglog(DBG_INFO, "BD: HD decors %d couches, sprites %d trames\n", hdPack.count(), hdSprPack.frameCount());
 		Dragons::g_renderBackend = &core;
 		dbglog(DBG_INFO, "BD: composition GPU (budget textures %lu Ko)\n", (unsigned long)(budget / 1024));

@@ -43,7 +43,11 @@ Credits::Credits(DragonsEngine *vm, FontManager *fontManager, BigfileArchive *bi
 	_curPosition = 0;
 }
 
+/* version du contenu de la surface du générique (une ligne ajoutée toutes les 16 images) : clé de cache de la composition GPU */
+static uint32 s_creditsVer = 1;
+
 void Credits::start() {
+	s_creditsVer++;
 	_surface = new Graphics::Surface();
 	_surface->create(320, 208, Graphics::PixelFormat::createFormatCLUT8());
 	_updateCounter = 0x78;
@@ -61,7 +65,9 @@ bool Credits::isRunning() {
 
 void Credits::draw() {
 	if (_running) {
+		g_surfaceVer = 0x20000000u | (s_creditsVer & 0x1fffffffu);
 		_vm->_screen->copyRectToSurface8bppWrappedY(*_surface, _vm->_screen->getPalette(2), _yOffset);
+		g_surfaceVer = 0;
 	}
 }
 
@@ -90,6 +96,7 @@ void Credits::update() {
 				convertToWideChar(line, (const byte *)" ", 40);
 			}
 			_fontManager->_fonts[0]->renderToSurface(_surface, 0, (_yOffset + 200) % 208, line, 40);
+			s_creditsVer++;
 
 		}
 

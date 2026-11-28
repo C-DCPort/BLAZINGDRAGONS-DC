@@ -91,6 +91,8 @@ uint32 g_hdSprPalMiss = 0, g_hdSprPal0 = 0, g_hdSprPal4 = 0;
 bool g_fullScreen = false;
 bool g_spriteExactUV = false;
 int g_spriteNoSoft = 0;
+uint32 g_spriteKey = 0;
+uint32 g_surfaceVer = 0;
 byte g_hdPal1Ref[512];
 bool g_hdPal1RefOn = false;
 bool g_hdGraphics = true;   /* sans HD.DAT / HDSPR.DAT, le moteur dessine l'original de toute façon */

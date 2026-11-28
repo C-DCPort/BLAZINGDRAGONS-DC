@@ -114,6 +114,8 @@ extern bool g_fullScreen;           /* option Affichage : vrai = image étirée 
 extern bool g_spriteExactUV;        /* texte HD : sprite réduit dessiné avec les coordonnées de texture exactes */
 extern byte g_hdPal1Ref[512];      /* palette 1 de référence des sprites HD du mini-jeu des pouces (au lieu de celle du curseur) */
 extern bool g_hdPal1RefOn;
+extern uint32 g_spriteKey;
+extern uint32 g_surfaceVer;         /* != 0 : version du contenu de la surface dessinée (texte, générique) : clé de cache sans relire ses pixels */          /* != 0 : trame d'acteur dessinée (fichier, décalage) : clé du cache de textures sans relire ses pixels */
 extern int g_spriteNoSoft;          /* > 0 : texte et cadres, mini-jeu des lapins : jamais de flou des sprites demi-transparents */
 extern bool g_hdGraphics;            /* option Graphismes : vrai = décors HD quand ils existent */
 extern RenderBackend *g_renderBackend;

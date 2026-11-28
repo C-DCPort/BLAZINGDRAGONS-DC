@@ -50,6 +50,7 @@ public:
 struct Stats {
 	uint32 hdSprHit = 0, hdSprMissNoFrame = 0, hdSprMissOther = 0;
 		uint32 missByActor[1024] = {0}; uint8 missKinds[1024] = {0};   /* diagnostic : trames absentes par fichier d'acteur */
+	uint32 palBusy = 0, hdLoads = 0;   /* couche à palette repassée en textures : aucune banque libre */
 	uint32 texCreated = 0, texFailed = 0, texEvicted = 0, quads = 0, skipped = 0, hdLoadRetry = 0;
 	size_t bytesCreated = 0;
 	double area = 0, areaOpq = 0;   /* surface dessinée (pixels du jeu), cumul : mesure de la charge du PVR */
@@ -114,6 +115,8 @@ private:
 	uint16 *_stage;                 /* tampon de conversion (512×256 pixels) */
 	std::vector<Op> _ops;
 	std::map<Key, Tex> _tex;        /* sprites et bitmaps */
+	struct FrameHash { uint32 h1, h2, wh; };
+	std::map<uint32, FrameHash> _frameHash;   /* empreinte du contenu de chaque trame d'acteur (calculée une fois) */
 	std::map<Key, LayerEntry> _layers;
 	struct HdLayerEntry { LayerEntry l; const HdEntry *e; bool failed; uint32 retryAt; int tries; };
 	bool _occNext = false; float _occ[4] = {0, 0, 0, 0};   /* rectangle opaque (fractions de texture) du prochain addQuad */

@@ -153,7 +153,11 @@ FontManager::~FontManager() {
 	free(_boxFontChr);
 }
 
+/* version du contenu des surfaces de texte : la composition GPU s'en sert comme clé au lieu de relire 2 × 64 Ko à chaque image */
+static uint32 s_fontVer = 1;
+
 void FontManager::addText(int16 x, int16 y, uint16 *text, uint16 length, uint8 fontType) {
+	s_fontVer++;
 	assert(length < 1024);
 	assert(fontType < 4);
 	_fonts[fontType]->renderToSurface(_surface, x, y, text, length);
@@ -187,8 +191,10 @@ void FontManager::draw(int boxPasses) {
 	struct NoSoft { NoSoft() { g_spriteNoSoft++; } ~NoSoft() { g_spriteNoSoft--; } } noSoft;
 	/* HD : cadres en résolution d'origine, texte en double résolution (affiché à 50 % = 1 pixel de sortie par pixel) */
 	if (g_hdGraphics && g_renderBackend != nullptr && _numHdLines < kMaxHdLines) {
+		g_surfaceVer = 0x40000000u | (s_fontVer & 0x3fffffffu);
 		for (int p = 0; p < boxPasses; p++)
 			_screen->copyRectToSurface8bpp(*_boxSurface, _screen->getPalette(2), 0, 0, Common::Rect(_boxSurface->w, _boxSurface->h), false, NORMAL);
+		g_surfaceVer = 0;
 		g_spriteExactUV = true;
 		for (int i = 0; i < _numHdLines; i++) {
 			const HdLine &l = _hdLines[i];
@@ -198,11 +204,14 @@ void FontManager::draw(int boxPasses) {
 		g_spriteExactUV = false;
 		return;
 	}
+	g_surfaceVer = 0x40000000u | (s_fontVer & 0x3fffffffu);
 	for (int p = 0; p < boxPasses; p++)
 		_screen->copyRectToSurface8bpp(*_surface, _screen->getPalette(2), 0, 0, Common::Rect(_surface->w, _surface->h), false, NORMAL);
+	g_surfaceVer = 0;
 }
 
 void FontManager::clearText() {
+	s_fontVer++;
 	_numTextEntries = 0;
 	_surface->fillRect(Common::Rect(_surface->w, _surface->h), 0);
 	_boxSurface->fillRect(Common::Rect(_boxSurface->w, _boxSurface->h), 0);
@@ -314,6 +323,7 @@ void FontManager::clearTextDialog(uint32 x1, uint32 y1, uint32 x2, uint32 y2) {
 //	assert(x1 > 0);
 //	assert(y1 > 0);
 	const Common::Rect cr((x1-1) * 8, (y1-1) * 8, (x2 + 1) * 8 + 1, (y2 + 1) * 8 + 1);
+	s_fontVer++;
 	_surface->fillRect(cr, 0);
 	_boxSurface->fillRect(cr.findIntersectingRect(Common::Rect(_boxSurface->w, _boxSurface->h)), 0);
 	clearHdLines(&cr);
@@ -323,6 +333,7 @@ void FontManager::clearTextDialog(uint32 x1, uint32 y1, uint32 x2, uint32 y2) {
 }
 
 void FontManager::drawBoxChar(uint32 x, uint32 y, uint8 tileIndex) {
+	s_fontVer++;
 	byte *pixels = (byte *)_surface->getBasePtr(x * 8, y * 8);
 	byte *data = _boxFontChr + tileIndex * 64;
 	for (int j = 0; j < 8; j++) {
